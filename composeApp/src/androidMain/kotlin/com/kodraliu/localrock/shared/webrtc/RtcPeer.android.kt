@@ -3,6 +3,10 @@ package com.kodraliu.localrock.shared.webrtc
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import com.kodraliu.localrock.shared.debug.DebugLog
+import com.kodraliu.localrock.shared.debug.DebugStateTrace
+import com.kodraliu.localrock.shared.debug.debugBrief
+import com.kodraliu.localrock.shared.debug.describeCandidate
 import com.kodraliu.localrock.shared.protocol.appContextOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +35,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.UUID
+
+private const val TAG = "rtc"
 
 actual val liveViewSupported: Boolean = true
 
@@ -69,6 +75,12 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
     private var savedSpeaker: Boolean? = null
 
     private val pc: PeerConnection
+    private val connTrace = DebugStateTrace(TAG, "pc connection", "NEW")
+    private val iceTrace = DebugStateTrace(TAG, "ice connection", "NEW")
+    private val gatheringTrace = DebugStateTrace(TAG, "ice gathering", "NEW")
+    private val signalingTrace = DebugStateTrace(TAG, "signaling", "STABLE")
+    private var lastInboundBytes = 0L
+    private var lastInboundAtMs = 0L
 
     init {
         val servers = iceServers.map { s ->
@@ -85,6 +97,7 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
         pc = requireNotNull(peerConnectionFactory.createPeerConnection(config, Observer())) {
             "createPeerConnection returned null"
         }
+        DebugLog.i(TAG) { "peer created servers=${iceServers.joinToString { it.url }}" }
     }
 
     override suspend fun createOffer(options: RtcOfferOptions): String {
@@ -164,17 +177,65 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
         }
     }
 
+    override suspend fun statsSnapshot(): String? = suspendCancellableCoroutine { cont ->
+        pc.getStats { report ->
+            val line = runCatching { compactStats(report.statsMap) }.getOrElse { "stats failed ${it.debugBrief()}" }
+            if (cont.isActive) cont.resume(line)
+        }
+    }
+
+    private fun compactStats(stats: Map<String, org.webrtc.RTCStats>): String {
+        fun num(s: org.webrtc.RTCStats?, key: String): Double? = (s?.members?.get(key) as? Number)?.toDouble()
+        fun rtp(type: String, kind: String) = stats.values.firstOrNull {
+            it.type == type && (it.members["kind"] ?: it.members["mediaType"]) == kind
+        }
+        val transport = stats.values.firstOrNull { it.type == "transport" }
+        val pair = (transport?.members?.get("selectedCandidatePairId") as? String)?.let { stats[it] }
+        fun cand(key: String) = (pair?.members?.get(key) as? String)?.let { stats[it] }
+        val local = cand("localCandidateId")
+        val remote = cand("remoteCandidateId")
+        val video = rtp("inbound-rtp", "video")
+        val audioIn = rtp("inbound-rtp", "audio")
+        val audioOut = rtp("outbound-rtp", "audio")
+        val source = stats.values.firstOrNull { it.type == "media-source" && it.members["kind"] == "audio" }
+        val bytes = num(video, "bytesReceived")?.toLong()
+        val now = DebugLog.elapsedMs()
+        val vin = if (bytes != null && lastInboundAtMs > 0 && now > lastInboundAtMs)
+            (bytes - lastInboundBytes) * 8 / (now - lastInboundAtMs) else null
+        if (bytes != null) { lastInboundBytes = bytes; lastInboundAtMs = now }
+        fun f(v: Double?, scale: Double = 1.0, digits: Int = 0): String = when {
+            v == null -> "-"
+            digits == 0 -> (v * scale).toLong().toString()
+            else -> (((v * scale) * 100).toLong() / 100.0).toString()
+        }
+        return buildString {
+            append("pair=${local?.members?.get("candidateType")}/${remote?.members?.get("candidateType")} ${local?.members?.get("protocol")}")
+            append(" rtt=${f(num(pair, "currentRoundTripTime"), 1000.0)}ms")
+            append(" out=${f(num(pair, "availableOutgoingBitrate"), 0.001)}kbps")
+            append(" vin=${vin ?: "-"}kbps")
+            append(" vlost=${f(num(video, "packetsLost"))} vjit=${f(num(video, "jitter"), 1000.0)}ms")
+            append(" fdec=${f(num(video, "framesDecoded"))} fdrop=${f(num(video, "framesDropped"))} fps=${f(num(video, "framesPerSecond"))}")
+            if (micTrack?.enabled() == true) {
+                append(" a_in=${f(num(audioIn, "audioLevel"), 1.0, 2)} a_out=${f(num(source, "audioLevel"), 1.0, 2)}")
+                append(" a_lost=${f(num(audioIn, "packetsLost"))} a_sent=${f(num(audioOut, "bytesSent"))}B")
+            }
+        }
+    }
+
     override val supportsVoiceCall: Boolean = true
 
     override suspend fun requestMicrophonePermission(): Boolean = MicrophoneAccess.request()
 
     override suspend fun startVoiceCall() {
+        DebugLog.i(TAG) { "startVoiceCall micTrack=${micTrack != null} remoteAudio=${remoteAudio != null} " +
+            "transceiverDir=${audioTransceiver?.direction}" }
         val sender = requireNotNull(audioTransceiver) { "No audio line" }.sender
         if (micTrack == null) {
             val source = peerConnectionFactory.createAudioSource(MediaConstraints())
             micSource = source
             micTrack = peerConnectionFactory.createAudioTrack("mic", source)
-            sender.setTrack(micTrack, false)
+            val ok = sender.setTrack(micTrack, false)
+            DebugLog.i(TAG) { "sender.setTrack ok=$ok" }
         }
         micTrack?.setEnabled(true)
         remoteAudio?.setEnabled(true)
@@ -186,6 +247,7 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
     override fun setRemoteAudioMuted(muted: Boolean) { remoteAudio?.setEnabled(!muted) }
 
     override fun stopVoiceCall() {
+        DebugLog.i(TAG) { "stopVoiceCall" }
         micTrack?.setEnabled(false)
         remoteAudio?.setEnabled(false)
         routeToSpeaker(false)
@@ -199,9 +261,12 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
                 savedMode = audio.mode
                 savedSpeaker = audio.isSpeakerphoneOn
             }
+            DebugLog.i(TAG) { "audio route on: saved mode=$savedMode speaker=$savedSpeaker, setting MODE_IN_COMMUNICATION" }
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
             useSpeaker(audio, true)
+            DebugLog.i(TAG) { "audio route on done: mode=${audio.mode} speaker=${audio.isSpeakerphoneOn}" }
         } else {
+            DebugLog.i(TAG) { "audio route off: restoring mode=$savedMode speaker=$savedSpeaker (now mode=${audio.mode})" }
             savedMode?.let { audio.mode = it }
             savedSpeaker?.let { useSpeaker(audio, it) }
             savedMode = null
@@ -215,19 +280,25 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
         if (android.os.Build.VERSION.SDK_INT >= 31) {
             val done = runCatching {
                 if (on) {
-                    val speaker = audio.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                    speaker != null && audio.setCommunicationDevice(speaker)
+                    val devices = audio.availableCommunicationDevices
+                    DebugLog.i(TAG) { "communication devices available types=${devices.map { it.type }}" }
+                    val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    val result = speaker != null && audio.setCommunicationDevice(speaker)
+                    DebugLog.i(TAG) { "setCommunicationDevice chosen=${speaker?.type} result=$result" }
+                    result
                 } else {
                     audio.clearCommunicationDevice()
                     true
                 }
-            }.getOrDefault(false)
+            }.onFailure { DebugLog.w(TAG) { "communication device call threw ${it.debugBrief()}" } }.getOrDefault(false)
             if (done) return
+            DebugLog.i(TAG) { "falling back to isSpeakerphoneOn=$on" }
         }
         audio.isSpeakerphoneOn = on
     }
 
     override fun close() {
+        DebugLog.i(TAG) { "close() connection=${_connectionState.value}" }
         stopVoiceCall()
         videoTrack.value = null
         _connectionState.value = RtcConnectionState.CLOSED
@@ -239,12 +310,14 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
 
     private inner class Observer : PeerConnection.Observer {
         override fun onIceCandidate(candidate: IceCandidate) {
+            DebugLog.i(TAG) { "local candidate ${describeCandidate(candidate.sdp)}" }
             _localCandidates.tryEmit(
                 RtcIceCandidate(candidate.sdpMid, candidate.sdpMLineIndex, candidate.sdp)
             )
         }
 
         override fun onTrack(transceiver: RtpTransceiver) {
+            DebugLog.i(TAG) { "onTrack kind=${transceiver.receiver.track()?.kind()} mid=${transceiver.mid}" }
             (transceiver.receiver.track() as? VideoTrack)?.let { videoTrack.value = it }
             // Robot audio stays silent until a call starts.
             (transceiver.receiver.track() as? AudioTrack)?.let {
@@ -258,6 +331,7 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
         }
 
         override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+            connTrace.change(newState.name)
             // Don't clobber the terminal CLOSED state set by close().
             if (_connectionState.value == RtcConnectionState.CLOSED) return
             _connectionState.value = when (newState) {
@@ -270,11 +344,22 @@ internal class AndroidRtcPeer(iceServers: List<RtcIceServer>) : RtcPeer {
             }
         }
 
-        override fun onSignalingChange(state: PeerConnection.SignalingState) {}
-        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {}
-        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
-        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
+        override fun onSignalingChange(state: PeerConnection.SignalingState) { signalingTrace.change(state.name) }
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) { iceTrace.change(state.name) }
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {
+            DebugLog.i(TAG) { "ice receiving=$receiving" }
+        }
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) { gatheringTrace.change(state.name) }
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {
+            DebugLog.i(TAG) { "candidates removed count=${candidates.size}" }
+        }
+        override fun onIceCandidateError(event: org.webrtc.IceCandidateErrorEvent) {
+            DebugLog.w(TAG) { "ice candidate error code=${event.errorCode} text=${event.errorText} url=${event.url}" }
+        }
+        override fun onSelectedCandidatePairChanged(event: org.webrtc.CandidatePairChangeEvent) {
+            DebugLog.i(TAG) { "selected pair changed local=${describeCandidate(event.local.sdp)} " +
+                "remote=${describeCandidate(event.remote.sdp)} reason=${event.reason} lastReceived=${event.lastDataReceivedMs}ms" }
+        }
         override fun onAddStream(stream: MediaStream) {}
         override fun onRemoveStream(stream: MediaStream) {}
         override fun onDataChannel(channel: DataChannel) {}

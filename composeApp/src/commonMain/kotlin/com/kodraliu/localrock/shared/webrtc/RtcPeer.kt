@@ -28,6 +28,8 @@ interface RtcPeer {
     suspend fun setRemoteAnswer(sdp: String)
     suspend fun addRemoteCandidate(candidate: RtcIceCandidate)
     suspend fun diagnostics(): RtcDiagnostics
+    /** One compact line of transport stats for the debug log; null where unsupported. */
+    suspend fun statsSnapshot(): String? = null
     val supportsVoiceCall: Boolean get() = false
     suspend fun requestMicrophonePermission(): Boolean = false
     suspend fun startVoiceCall() { error("Voice calls are unavailable on this platform") }
