@@ -4,6 +4,7 @@ import com.kodraliu.localrock.shared.model.Room
 import com.kodraliu.localrock.shared.mqtt.MqttClient
 import com.kodraliu.localrock.shared.mqtt.MqttTopics
 import com.kodraliu.localrock.shared.protocol.V1Response
+import com.kodraliu.localrock.shared.debug.DebugLog
 import com.kodraliu.localrock.shared.protocol.saveDebugBlob
 import com.kodraliu.localrock.shared.vacuum.map.FloorMaterial
 import com.kodraliu.localrock.shared.vacuum.map.MapFormat
@@ -292,13 +293,21 @@ class VacuumRepository(
      */
     fun setLiveMapRate(on: Boolean) {
         liveMapViewers = (liveMapViewers + if (on) 1 else -1).coerceAtLeast(0)
+        DebugLog.i("map") { "live map rate on=$on viewers=$liveMapViewers state=${_status.value.state}" }
     }
+
+    private var loggedMapPollMs = -1L
 
     private suspend fun waitForNextMapPoll(normalMs: Long) {
         var waited = 0L
         while (true) {
             val live = liveMapViewers > 0 && _status.value.state in ACTIVE_STATES
-            if (waited >= mapPollIntervalMs(live, normalMs)) break
+            val interval = mapPollIntervalMs(live, normalMs)
+            if (interval != loggedMapPollMs && DebugLog.enabled) {
+                DebugLog.i("map") { "map poll interval ${loggedMapPollMs}ms -> ${interval}ms live=$live viewers=$liveMapViewers state=${_status.value.state}" }
+                loggedMapPollMs = interval
+            }
+            if (waited >= interval) break
             delay(250)
             waited += 250
         }

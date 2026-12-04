@@ -1,5 +1,7 @@
 package com.kodraliu.localrock.shared.vacuum.camera
 
+import com.kodraliu.localrock.shared.debug.DebugLog
+import com.kodraliu.localrock.shared.debug.debugBrief
 import com.kodraliu.localrock.shared.webrtc.RtcPeer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,7 +37,10 @@ class CameraVoiceCall internal constructor(
     private var callClientId: String? = null
     private var blockedPeer: RtcPeer? = null
 
+    private inline fun dbg(id: String?, message: () -> String) = DebugLog.i("call") { "[$id] ${message()}" }
+
     fun start() {
+        dbg(currentClientId()) { "start() called job=${job != null} streaming=${streaming()} peerState=${currentPeer()?.connectionState?.value} blocked=${currentPeer() != null && currentPeer() === blockedPeer}" }
         if (job != null || !streaming()) return
         val peer = currentPeer() ?: return
         val id = currentClientId() ?: return
@@ -54,14 +59,22 @@ class CameraVoiceCall internal constructor(
         callClientId = id
         val next = scope.launch(start = CoroutineStart.LAZY) {
             var requested = false
+            var endReason = "cancelled"
+            val callStart = DebugLog.elapsedMs()
+            fun step(name: String) = dbg(id) { "$name (+${DebugLog.elapsedMs() - callStart}ms, peer=${peer.connectionState.value})" }
             try {
-                if (!peer.requestMicrophonePermission()) {
+                step("requesting microphone permission")
+                val granted = peer.requestMicrophonePermission()
+                step("microphone permission granted=$granted")
+                if (!granted) {
+                    endReason = "permission denied"
                     _error.value = "Microphone permission was not granted. Allow it for LocalRock in your phone's Settings to make a call."
                     return@launch
                 }
                 currentCoroutineContext().ensureActive()
                 checkCurrent(peer, id)
                 withTimeout(commandTimeoutMs) { requireOwner(id) }
+                step("ownership confirmed")
                 // Finish an issued start before cleanup, including when End call is tapped meanwhile.
                 withContext(NonCancellable) {
                     withTimeout(commandTimeoutMs) {
@@ -72,23 +85,31 @@ class CameraVoiceCall internal constructor(
                     }
                 }
                 currentCoroutineContext().ensureActive()
+                step("start_voice_chat acknowledged")
                 checkCurrent(peer, id)
+                step("startVoiceCall (setTrack, audio route) begin")
                 withTimeout(commandTimeoutMs) { peer.startVoiceCall() }
+                step("startVoiceCall done")
                 currentCoroutineContext().ensureActive()
                 checkCurrent(peer, id)
                 _microphoneMuted.value = false
                 _remoteAudioMuted.value = false
                 _active.value = true
                 _busy.value = false
+                step("call active")
                 awaitCancellation()
-            } catch (_: TimeoutCancellationException) {
+            } catch (e: TimeoutCancellationException) {
                 if (requested) blockedPeer = peer
+                endReason = "timeout ${e.debugBrief()}"
                 _error.value = "Call setup timed out. End video and reconnect before retrying."
             } catch (e: CancellationException) {
+                endReason = "cancelled by stop/release (active=${_active.value})"
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                endReason = "error ${e.debugBrief()}"
                 _error.value = "The voice call could not start. Video remains available."
             } finally {
+                step("call ending, reason: $endReason")
                 peer.stopVoiceCall()
                 _active.value = false
                 _microphoneMuted.value = true
@@ -101,7 +122,9 @@ class CameraVoiceCall internal constructor(
                         withTimeout(commandTimeoutMs) {
                             if (owner() == id) acknowledge("stop_voice_chat")
                         }
-                    } catch (_: Exception) {
+                        step("stop_voice_chat acknowledged")
+                    } catch (e: Exception) {
+                        step("stop_voice_chat failed ${e.debugBrief()}")
                         blockedPeer = peer
                         _error.value = "Phone audio is off, but the robot did not confirm call cleanup. End video before retrying."
                     }
@@ -120,6 +143,7 @@ class CameraVoiceCall internal constructor(
     }
 
     fun stop() {
+        dbg(callClientId) { "stop() called active=${_active.value} busy=${_busy.value} job=${job != null}" }
         callPeer?.stopVoiceCall()
         _active.value = false
         _microphoneMuted.value = true
@@ -177,7 +201,9 @@ class CameraVoiceCall internal constructor(
     private suspend fun requireOwner(id: String) { check(owner() == id) }
 
     private suspend fun owner(): String {
+        val sentAt = DebugLog.elapsedMs()
         val response = rpc.call("get_homesec_connect_status", JsonArray(emptyList()))
+        dbg(callClientId) { "get_homesec_connect_status ${if (response.error == null) "ok" else "error"} in ${DebugLog.elapsedMs() - sentAt}ms" }
         check(response.error == null)
         val result = if (response.result is JsonArray) response.result.singleOrNull() else response.result
         return (result as? JsonObject)?.get("client_id")?.jsonPrimitive?.contentOrNull
@@ -185,7 +211,10 @@ class CameraVoiceCall internal constructor(
     }
 
     private suspend fun acknowledge(method: String, params: JsonElement = JsonArray(emptyList())) {
+        val sentAt = DebugLog.elapsedMs()
+        dbg(callClientId) { "$method sent" }
         val response = rpc.call(method, params)
+        dbg(callClientId) { "$method response in ${DebugLog.elapsedMs() - sentAt}ms error=${response.error?.get("code")} result=${response.result}" }
         check(response.error == null)
         val result = if (response.result is JsonArray) response.result.singleOrNull() else response.result
         check(result == JsonPrimitive("ok"))

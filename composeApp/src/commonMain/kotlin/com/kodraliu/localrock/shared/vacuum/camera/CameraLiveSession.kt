@@ -1,5 +1,9 @@
 package com.kodraliu.localrock.shared.vacuum.camera
 
+import com.kodraliu.localrock.shared.debug.DebugLog
+import com.kodraliu.localrock.shared.debug.debugBrief
+import com.kodraliu.localrock.shared.debug.describeCandidate
+import com.kodraliu.localrock.shared.debug.startPlatformWatch
 import com.kodraliu.localrock.shared.protocol.V1Response
 import com.kodraliu.localrock.shared.vacuum.VacuumSession
 import com.kodraliu.localrock.shared.webrtc.*
@@ -76,7 +80,13 @@ class CameraLiveSession internal constructor(
         var startAcknowledged = false
         var peer: RtcPeer? = null
         var stage = "Preparing"
+        val startMs = DebugLog.elapsedMs()
+        var peerStateSinceMs = startMs
+        var connectedSinceMs = startMs
     }
+
+    private inline fun Attempt.dbg(message: () -> String) =
+        DebugLog.i("cam") { "[$id +${DebugLog.elapsedMs() - startMs}ms] ${message()}" }
 
     fun start(pin: String, test: CameraVideoTest = CameraVideoTest.OEM_MATCH, quality: CameraVideoQuality = CameraVideoQuality.SD) {
         if (disposed || attemptJob != null || !accessAllowed()) return
@@ -85,6 +95,7 @@ class CameraLiveSession internal constructor(
             return
         }
         val attempt = Attempt(clientId(), test, quality)
+        attempt.dbg { "session start test=${test.code} quality=${quality.name}" }
         activeAttempt = attempt
         _quality.value = quality
         _qualityError.value = null
@@ -94,18 +105,24 @@ class CameraLiveSession internal constructor(
         // Assign before starting, including when a fake RPC completes synchronously in tests.
         attemptJob = scope.launch(start = CoroutineStart.LAZY) {
             var failure: String? = null
+            val stopWatch = if (DebugLog.enabled) startPlatformWatch() else ({})
             try {
                 connect(attempt, pin)
             } catch (e: TimeoutCancellationException) {
                 failure = "${attempt.stage} timed out. Check the robot and local server, then retry."
+                attempt.dbg { "FAIL timeout in stage '${attempt.stage}': ${e.debugBrief()}" }
             } catch (e: CancellationException) {
+                attempt.dbg { "cancelled in stage '${attempt.stage}' state=${_state.value} peer=${attempt.peer?.connectionState?.value}" }
                 throw e
             } catch (e: CameraFailure) {
                 failure = e.message
-            } catch (_: Exception) {
+                attempt.dbg { "FAIL in stage '${attempt.stage}' peer=${attempt.peer?.connectionState?.value}: ${e.message}" }
+            } catch (e: Exception) {
                 // Native/protocol exceptions may contain SDP, ICE or credentials.
                 failure = "${attempt.stage} failed. Check the robot and local server, then retry."
+                attempt.dbg { "FAIL exception in stage '${attempt.stage}': ${e.debugBrief()}" }
             } finally {
+                attempt.dbg { "teardown begin failure=${failure ?: "none"} callActive=${voice.active.value} callBusy=${voice.busy.value}" }
                 _state.value = State.Stopping
                 qualityJob?.cancel()
                 withContext(NonCancellable) { voice.release() }
@@ -114,6 +131,8 @@ class CameraLiveSession internal constructor(
                 try { attempt.peer?.close() } catch (_: Exception) { /* Continue preview cleanup. */ }
                 withContext(NonCancellable) { releaseOwnedPreview(attempt) }
                 _state.value = failure?.let { State.Failed(it) } ?: State.Idle
+                attempt.dbg { "teardown done, state=${_state.value} cleanupWarning=${_cleanupWarning.value != null}" }
+                stopWatch()
                 attemptJob = null
                 if (disposed) scope.cancel()
             }
@@ -160,6 +179,7 @@ class CameraLiveSession internal constructor(
     }
 
     fun stop() {
+        DebugLog.i("cam") { "stop() requested state=${_state.value} attempt=${activeAttempt?.id}" }
         voice.stop()
         qualityJob?.cancel()
         if (attemptJob != null) {
@@ -198,6 +218,7 @@ class CameraLiveSession internal constructor(
 
     private suspend fun connect(attempt: Attempt, pin: String) = coroutineScope {
         fun stage(value: String) {
+            attempt.dbg { "stage '$value'" }
             attempt.stage = value
             _state.value = State.Connecting("$value…")
         }
@@ -248,10 +269,12 @@ class CameraLiveSession internal constructor(
             val peer = createPeer(listOf(RtcIceServer(url, user, password)))
             attempt.peer = peer
             _peer.value = peer
+            if (DebugLog.enabled) signalingScope.launch { watchPeerForDebug(attempt, peer) }
             val offerSent = CompletableDeferred<Unit>()
             localIce = signalingScope.launch {
                 offerSent.await()
                 peer.localCandidates.collect { candidate ->
+                    attempt.dbg { "send local candidate ${describeCandidate(candidate.candidate)}" }
                     command("send_ice_to_robot", obj("app_ice", encode(buildJsonObject {
                         put("candidate", candidate.candidate)
                         put("sdpMLineIndex", candidate.sdpMLineIndex)
@@ -261,7 +284,9 @@ class CameraLiveSession internal constructor(
             }
             stage("Sending video offer")
             val offer = peer.createOffer(attempt.test.offerOptions)
+            attempt.dbg { "offer created bytes=${offer.length}" }
             command("send_sdp_to_robot", obj("app_sdp", encodeCameraOffer(offer, attempt.test.literalSdpLineBreaks)))
+            attempt.dbg { "offer sent" }
             offerSent.complete(Unit)
             // Ask for robot ICE while its SDP is pending, as the OEM does. Native WebRTC must
             // still receive the answer first. Bound and deduplicate candidates until that point.
@@ -269,9 +294,14 @@ class CameraLiveSession internal constructor(
             val candidates = Channel<RtcIceCandidate>(64)
             fun pollRemoteIce(): Job = signalingScope.launch {
                 val seen = mutableSetOf<String>()
+                var polls = 0
                 try {
                     while (isActive) {
                         val entries = objectResult(command("get_device_ice").result)?.get("dev_ice")
+                        polls++
+                        if (polls == 1 || (entries is JsonArray && entries.size > seen.size)) attempt.dbg {
+                            "get_device_ice poll #$polls ${if (entries is JsonArray) "entries=${entries.size}" else entries}"
+                        }
                         when {
                             entries == JsonPrimitive("retry") -> Unit
                             entries is JsonArray -> entries.forEach { entry ->
@@ -282,6 +312,7 @@ class CameraLiveSession internal constructor(
                                     val obj = decodeObject(raw, "video candidate")
                                     val candidate = (obj["candidate"] as? JsonPrimitive)?.contentOrNull
                                         ?: throw CameraFailure("The robot returned an invalid video candidate.")
+                                    attempt.dbg { "remote candidate ${describeCandidate(candidate)}" }
                                     candidates.send(RtcIceCandidate(
                                         (obj["sdpMid"] as? JsonPrimitive)?.contentOrNull,
                                         (obj["sdpMLineIndex"] as? JsonPrimitive)?.intOrNull ?: 0,
@@ -297,32 +328,46 @@ class CameraLiveSession internal constructor(
             }
             signalingScope.launch {
                 answerApplied.await()
-                for (candidate in candidates) peer.addRemoteCandidate(candidate)
+                for (candidate in candidates) {
+                    try { peer.addRemoteCandidate(candidate) } catch (e: Exception) {
+                        attempt.dbg { "addRemoteCandidate threw ${e.debugBrief()}" }
+                        throw e
+                    }
+                }
             }
             if (attempt.test.earlyRemoteIce) remoteIce = pollRemoteIce()
             stage("Waiting for robot answer")
             var answer: String? = null
+            var sdpPolls = 0
             while (answer == null) {
                 val raw = objectResult(command("get_device_sdp").result)?.get("dev_sdp") as? JsonPrimitive
                     ?: throw CameraFailure("The robot returned an invalid video answer.")
+                sdpPolls++
                 if (raw.content == "retry") { delay(1_000); continue }
                 answer = decodeCameraAnswer(raw.content)
             }
+            attempt.dbg { "answer received after $sdpPolls poll(s) bytes=${answer.length}" }
             stage("Applying robot answer")
             peer.setRemoteAnswer(answer)
+            attempt.dbg { "answer applied" }
             answerApplied.complete(Unit)
             if (!attempt.test.earlyRemoteIce) remoteIce = pollRemoteIce()
             stage("Connecting video")
             peer.connectionState.first { connection ->
                 when (connection) {
-                    RtcConnectionState.FAILED, RtcConnectionState.CLOSED, RtcConnectionState.DISCONNECTED ->
+                    RtcConnectionState.FAILED, RtcConnectionState.CLOSED, RtcConnectionState.DISCONNECTED -> {
+                        attempt.dbg { "FAIL while connecting: peer state $connection (any DISCONNECTED/FAILED/CLOSED before first CONNECTED is fatal)" }
                         throw CameraFailure("Video connection failed. Check connectivity and retry.")
+                    }
                     else -> connection == RtcConnectionState.CONNECTED
                 }
             }
+            attempt.connectedSinceMs = DebugLog.elapsedMs()
+            attempt.dbg { "peer CONNECTED" }
             stage("Waiting for video frames")
             do {
                 if (peer.connectionState.value != RtcConnectionState.CONNECTED) {
+                    attempt.dbg { "FAIL before first frame: peer state ${peer.connectionState.value}" }
                     throw CameraFailure("Video connection lost before receiving frames.")
                 }
                 _diagnostics.value = withTimeoutOrNull(2_000) { peer.diagnostics() } ?: RtcDiagnostics()
@@ -331,19 +376,63 @@ class CameraLiveSession internal constructor(
             peer
         }
         _state.value = State.Streaming
+        attempt.dbg { "streaming: ${_diagnostics.value.summary} ${_diagnostics.value.videoWidth}x${_diagnostics.value.videoHeight}" }
         // Keep trickle ICE alive until the session ends; a first CONNECTED event need not be final.
         launch {
-            pc.connectionState.first { it != RtcConnectionState.CONNECTED }
+            val lost = pc.connectionState.first { it != RtcConnectionState.CONNECTED }
+            attempt.dbg {
+                "FAIL while streaming: peer state $lost (any non-CONNECTED state is fatal, no grace period); " +
+                    "was CONNECTED for ${DebugLog.elapsedMs() - attempt.connectedSinceMs}ms; " +
+                    "callActive=${voice.active.value} callBusy=${voice.busy.value}"
+            }
             throw CameraFailure("Video connection lost. Retry to start a new viewing session.")
         }
         try {
+            var lastSummary = ""
             while (isActive) {
                 _diagnostics.value = withTimeoutOrNull(2_000) { pc.diagnostics() } ?: RtcDiagnostics()
+                if (DebugLog.enabled && _diagnostics.value.summary != lastSummary) {
+                    lastSummary = _diagnostics.value.summary
+                    attempt.dbg { "path now: $lastSummary" }
+                }
                 delay(2_000)
             }
         } finally {
             localIce?.cancel()
             remoteIce?.cancel()
+        }
+    }
+
+    /** Debug only: peer state history, selected pair at connect and 2 s after each change, stats every 5 s. */
+    private suspend fun watchPeerForDebug(attempt: Attempt, peer: RtcPeer): Unit = coroutineScope {
+        suspend fun logPair(label: String) {
+            val d = try { withTimeoutOrNull(2_000) { peer.diagnostics() } } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            attempt.dbg { "pair $label: ${d?.summary ?: "unavailable"} video=${d?.videoWidth}x${d?.videoHeight}" }
+        }
+        launch {
+            try {
+                while (isActive) {
+                    delay(5_000)
+                    if (peer.connectionState.value == RtcConnectionState.CONNECTED) {
+                        val line = withTimeoutOrNull(2_000) { peer.statsSnapshot() }
+                        if (line != null) attempt.dbg { "stats $line" }
+                    }
+                }
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { attempt.dbg { "stats loop ${e.debugBrief()}" } }
+        }
+        var previous = peer.connectionState.value
+        var pairJob: Job? = null
+        peer.connectionState.collect { state ->
+            val held = DebugLog.elapsedMs() - attempt.peerStateSinceMs
+            attempt.peerStateSinceMs = DebugLog.elapsedMs()
+            attempt.dbg { "peer state $previous -> $state (previous held ${held}ms) callActive=${voice.active.value}" }
+            previous = state
+            pairJob?.cancel()
+            pairJob = launch {
+                if (state == RtcConnectionState.CONNECTED) logPair("at connect")
+                delay(2_000)
+                logPair("2s after $state")
+            }
         }
     }
 
@@ -376,6 +465,8 @@ class CameraLiveSession internal constructor(
         repeat(TURN_ATTEMPTS) { n ->
             val turn = objectResult(command("get_turn_server").result)
             val url = (turn?.get("url") as? JsonPrimitive)?.contentOrNull
+            // Status and server address only; user and pwd are never logged.
+            DebugLog.i("cam") { "get_turn_server poll ${n + 1}/$TURN_ATTEMPTS ${if (url == null) "no url" else "url=$url"}" }
             if (turn != null && url != null && url != "retry") return turn
             if (n < TURN_ATTEMPTS - 1) delay(TURN_RETRY_MS)
         }
@@ -385,9 +476,13 @@ class CameraLiveSession internal constructor(
     /** Refusals are shown with the official app's error code and fix text; transient ones are retried first. */
     private suspend fun startPreview(params: JsonElement): V1Response {
         var accepted: V1Response? = null
+        var tries = 0
         val error = CameraStartRetry.run {
+            tries++
+            val sentAt = DebugLog.elapsedMs()
             val response = rpc.call("start_camera_preview", params)
             val code = (response.error?.get("code") as? JsonPrimitive)?.intOrNull
+            DebugLog.i("cam") { "start_camera_preview attempt #$tries ${if (response.error == null) "ok" else "refused code=$code"} in ${DebugLog.elapsedMs() - sentAt}ms" }
             // These keep their own explanations and are never retried.
             if (code == -1007 || code == -10012 || code == -10014) throw CameraFailure(codeHint("start_camera_preview", code))
             if (response.error == null) { accepted = response; CameraStartRetry.Attempt.Ok }
@@ -398,9 +493,17 @@ class CameraLiveSession internal constructor(
     }
 
     private suspend fun command(method: String, params: JsonElement = JsonArray(emptyList())): V1Response {
-        val response = rpc.call(method, params)
+        val sentAt = DebugLog.elapsedMs()
+        val response = try { rpc.call(method, params) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            DebugLog.w("cam") { "rpc $method threw ${e.debugBrief()} after ${DebugLog.elapsedMs() - sentAt}ms" }
+            throw e
+        }
+        // Polling calls are logged by their callers; the rest are logged here with timing.
+        if (method != "get_device_ice" && method != "get_device_sdp" && method != "get_turn_server")
+            DebugLog.d("cam") { "rpc $method ${if (response.error == null) "ok" else "error"} in ${DebugLog.elapsedMs() - sentAt}ms" }
         response.error?.let { error ->
             val code = (error["code"] as? JsonPrimitive)?.intOrNull
+            DebugLog.w("cam") { "rpc $method error code=$code" }
             val hint = when {
                 method == "check_homesec_password" && (code == -10009 || code == -10010) ->
                     CameraStartErrors.fromRobotCode(code).display()
