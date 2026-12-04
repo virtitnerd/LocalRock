@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.kodraliu.localrock.shared.debug.DebugLog
 import com.kodraliu.localrock.shared.vacuum.VacuumStateCodes
 import com.kodraliu.localrock.shared.vacuum.camera.CameraMotionController
 import com.kodraliu.localrock.shared.vacuum.camera.CameraCredentialEntry
@@ -150,13 +151,23 @@ fun CameraLiveViewScreen(viewModel: VacuumViewModel, onBack: () -> Unit) {
         if (expanded) {motion.release(); expanded=false}
         else requestExit(true)
     }
-    DisposableEffect(live, motion, entry) { onDispose { entry.cancel(); motion.dispose(); live.dispose() } }
+    DisposableEffect(live, motion, entry) {
+        DebugLog.i("ui") { "live view screen opened model=${viewModel.modelName}" }
+        onDispose {
+            DebugLog.i("ui") { "live view screen disposed" }
+            entry.cancel(); motion.dispose(); live.dispose()
+        }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { DebugLog.i("ui") { "lifecycle ON_START" } }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { DebugLog.i("ui") { "lifecycle ON_RESUME state=$state" } }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        DebugLog.i("ui") { "lifecycle ON_PAUSE state=$state (mutes microphone, releases motion)" }
         motion.release()
         live.voice.muteMicrophone(true)
     }
     // A microphone permission prompt can pause the app without backgrounding it.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        DebugLog.i("ui") { "lifecycle ON_STOP state=$state (stops the live session)" }
         entry.cancel()
         testingEnabled = false
         pin = ""
@@ -313,6 +324,7 @@ fun CameraLiveViewScreen(viewModel: VacuumViewModel, onBack: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(s.message, textAlign = TextAlign.Center)
+                    DebugLogActions()
                     if (controlsAllowed) CameraCleaningButton(viewModel, motion)
                     motionError?.let { Text(it, color = Color.Yellow, textAlign = TextAlign.Center) }
                     cleanupWarning?.let { Text(it, color = Color.Yellow, textAlign = TextAlign.Center) }

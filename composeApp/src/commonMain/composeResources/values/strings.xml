@@ -11,4 +11,8 @@
     <string name="login_code">Login code</string>
     <string name="login_error_failed">Sign-in failed</string>
     <string name="login_demo">Explore the demo (no server needed)</string>
+    <string name="debug_log_title">Debug log (debug builds only)</string>
+    <string name="debug_log_copy">Copy debug log</string>
+    <string name="debug_log_clear">Clear</string>
+    <string name="debug_log_copied">Copied %1$d lines</string>
 </resources>

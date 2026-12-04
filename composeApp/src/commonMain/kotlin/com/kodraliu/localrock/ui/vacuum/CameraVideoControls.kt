@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
+import com.kodraliu.localrock.shared.debug.DebugLog
 import com.kodraliu.localrock.shared.vacuum.VacuumStateCodes
 import com.kodraliu.localrock.shared.vacuum.camera.CameraLiveSession
 import com.kodraliu.localrock.shared.vacuum.camera.CameraVideoQuality
@@ -91,6 +92,7 @@ internal fun CameraVideoControls(
     val callLabel = if (callBusy) "Cancel call" else if (callActive) "End call" else "Start call"
     val callEnabled = callActive || callBusy || (ready && callsSupported)
     val toggleCall: () -> Unit = {
+        DebugLog.i("call") { "call button tapped: callActive=$callActive callBusy=$callBusy ready=$ready peerState=${peer?.connectionState?.value}" }
         motion.release()
         if (callActive || callBusy) voice.stop() else voice.start()
     }
@@ -318,6 +320,7 @@ internal fun CameraVideoControls(
                 Text("Use your phone's volume buttons for the sound you hear. Calls are experimental and audio is not saved.")
             } else Text("Voice calls are not available on this device.")
             callError?.let {Text(it,color=MaterialTheme.colorScheme.error)}
+            DebugLogActions()
             Button(onClick={},enabled=false,modifier=Modifier.fillMaxWidth()) {Text("Activate Remote Viewing")}
             Button(onClick={},enabled=false,modifier=Modifier.fillMaxWidth()) {Text("Deactivate Remote Viewing")}
             Text("Activate remote viewing in the official Roborock app while connected to Roborock's servers, before switching to the local server. Activation controls are unavailable in LocalRock.")

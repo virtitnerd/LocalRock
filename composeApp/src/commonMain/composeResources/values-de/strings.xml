@@ -11,4 +11,8 @@
     <string name="login_code">Anmeldecode</string>
     <string name="login_error_failed">Anmeldung fehlgeschlagen</string>
     <string name="login_demo">Demo ausprobieren (kein Server nötig)</string>
+    <string name="debug_log_title">Debug-Protokoll (nur Debug-Builds)</string>
+    <string name="debug_log_copy">Debug-Protokoll kopieren</string>
+    <string name="debug_log_clear">Leeren</string>
+    <string name="debug_log_copied">%1$d Zeilen kopiert</string>
 </resources>
